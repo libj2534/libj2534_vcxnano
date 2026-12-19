@@ -1,0 +1,14 @@
+#undef PassThruOpen
+#undef PassThruClose
+#undef PassThruConnect
+#undef PassThruDisconnect
+#undef PassThruReadMsgs
+#undef PassThruWriteMsgs
+#undef PassThruStartPeriodicMsg
+#undef PassThruStopPeriodicMsg
+#undef PassThruStartMsgFilter
+#undef PassThruStopMsgFilter
+#undef PassThruSetProgrammingVoltage
+#undef PassThruReadVersion
+#undef PassThruGetLastError
+#undef PassThruIoctl

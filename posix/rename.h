@@ -1,0 +1,15 @@
+/* OpenVCX's PassThru functions under another name: posix/abi.c exports the real ones. */
+#define PassThruOpen ovx_PassThruOpen
+#define PassThruClose ovx_PassThruClose
+#define PassThruConnect ovx_PassThruConnect
+#define PassThruDisconnect ovx_PassThruDisconnect
+#define PassThruReadMsgs ovx_PassThruReadMsgs
+#define PassThruWriteMsgs ovx_PassThruWriteMsgs
+#define PassThruStartPeriodicMsg ovx_PassThruStartPeriodicMsg
+#define PassThruStopPeriodicMsg ovx_PassThruStopPeriodicMsg
+#define PassThruStartMsgFilter ovx_PassThruStartMsgFilter
+#define PassThruStopMsgFilter ovx_PassThruStopMsgFilter
+#define PassThruSetProgrammingVoltage ovx_PassThruSetProgrammingVoltage
+#define PassThruReadVersion ovx_PassThruReadVersion
+#define PassThruGetLastError ovx_PassThruGetLastError
+#define PassThruIoctl ovx_PassThruIoctl

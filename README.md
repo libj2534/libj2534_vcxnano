@@ -1,0 +1,26 @@
+# libj2534_vcxnano
+
+J2534 04.04 driver for the VXDIAG VCX Nano on Linux and Android. It is [OpenVCX](https://github.com/erik683/OpenVCX) by Erik Fuller and the OpenVCX contributors, unchanged where it could be, with a POSIX layer under it. LGPL-3.0-only, like OpenVCX: see LICENSE and COPYING.
+
+`openvcx/` is OpenVCX's `dll/` at the commit in `openvcx/UPSTREAM`, with these changes:
+
+- J1962_PINS 0x0100 (pin 1) is accepted on CAN channels and routed to the third CAN controller, the single wire one on the GM Nano. VXDIAG's own driver sends pin 0x0100 and controller 2 for SW_CAN_PS.
+- CAN TxFlags and RxStatus are converted to and from the firmware's bits the way VXDIAG's driver (VCXPT32.dll 04.04.210328) does: SW_CAN_HV_TX 0x400 is 0x1000 on the wire, ISO15765_FRAME_PAD 0x40 is 0x200, ISO15765_ADDR_TYPE 0x80 is 0x400, and back for received messages (0x1000 is SW_CAN_HV_RX). K-line messages keep OpenVCX's raw flags.
+- On POSIX the port is the PassThruOpen name, VCX_NANO_PORT or /dev/ttyACM0 instead of a COM1-32 scan, and PassThruClose releases it.
+
+`posix/` is the rest:
+
+- `windows.h` and `compat.c`: the Win32 calls OpenVCX makes, on pthreads and clocks, and the serial port as a tty or an Android usbfs fd (`usbfd:<fd>`). On USB it speaks CDC to the Nano's CH343, or FTDI to an FT232R.
+- `abi.c`: the 14 PassThru exports with 32-bit `unsigned long`, as on Windows. OpenVCX's own are built as `ovx_PassThru*` (`rename.h`).
+
+The GM Nano's SW_CAN_HS and SW_CAN_NS (83.3k) are not supported. VXDIAG's driver refuses them too.
+
+## Build
+
+```
+make            # build/linux/libj2534_vcxnano.so
+make android    # build/android/arm64-v8a/libj2534_vcxnano.so, NDK=<Android NDK>
+make test       # a fake Nano on a pty: SW-CAN and HS-CAN opens checked against VXDIAG's frames
+```
+
+On Linux the Nano shows up as /dev/ttyACM0 (CH343) or /dev/ttyUSB0 (FTDI); give the path as the PassThruOpen name or in VCX_NANO_PORT. `VCX_NANO_LOG=<file>` and `VCX_NANO_LOG_LEVEL=2` write OpenVCX's log.

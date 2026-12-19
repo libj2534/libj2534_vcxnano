@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""A fake VCX Nano on a pty, and Tech3Win's SW-CAN and HS-CAN opens through the driver.
+
+The frames the driver sends are checked against what VXDIAG's own driver sent a GM Nano
+for the same calls (its log of a 2010 9-3, 2026-11-15).  The device side answers every
+command with status 00 and speaks the PASSTHRU session handshake the way the firmware
+does: the key is GETINFO bytes 16..23 followed by the DH secret, which is 1.
+
+    python3 test/fake_nano.py build/linux/libj2534_vcxnano.so
+"""
+import ctypes as C
+import os
+import struct
+import sys
+import threading
+import time
+
+DELTA = 0x9E3779B9
+MARKER = 0xA567A567
+M32 = 0xFFFFFFFF
+
+
+def xxtea(data, key, decrypt):
+    w = list(struct.unpack("<%dI" % (len(data) // 4), data))
+    k = struct.unpack("<4I", key)
+    n = len(w)
+    rounds = 64 + 52 // n
+
+    def mx(z, y, s, i, e):
+        return ((((z >> 5) ^ (y << 2)) + ((y >> 3) ^ (z << 4))) ^ ((y ^ s) + (z ^ k[(i & 3) ^ e]))) & M32
+
+    if not decrypt:
+        s, z = 0, w[-1]
+        for _ in range(rounds):
+            s = (s + DELTA) & M32
+            e = (s >> 2) & 3
+            for i in range(n - 1):
+                w[i] = (w[i] + mx(z, w[i + 1], s, i, e)) & M32
+                z = w[i]
+            w[-1] = (w[-1] + mx(z, w[0], s, n - 1, e)) & M32
+            z = w[-1]
+    else:
+        s, y = (rounds * DELTA) & M32, w[0]
+        while s:
+            e = (s >> 2) & 3
+            for i in range(n - 1, 0, -1):
+                w[i] = (w[i] - mx(w[i - 1], y, s, i, e)) & M32
+                y = w[i]
+            w[0] = (w[0] - mx(w[-1], y, s, 0, e)) & M32
+            y = w[0]
+            s = (s - DELTA) & M32
+    return struct.pack("<%dI" % n, *w)
+
+
+def frame(content):
+    content = bytes(content) + bytes([sum(content) & 0xFF])
+    out = bytearray([0xBB])
+    for b in content:
+        out += bytes([0xDD, ~b & 0xFF]) if b in (0xBB, 0xDD, 0xEE) else bytes([b])
+    return bytes(out + b"\xBB")
+
+
+# 64 info bytes in the layout of the real reply: name at 28, firmware version at 60
+INFO = bytearray(64)
+INFO[16:24] = bytes.fromhex("1122334455667788")
+INFO[28:36] = b"VCX-NANO"
+INFO[60:64] = bytes([1, 9, 4, 2])
+KEY = bytes(INFO[16:24]) + struct.pack("<Q", 1)
+
+
+def seal(plain):
+    tail = struct.pack("<I", MARKER) + bytes(12)
+    return xxtea(plain + tail, KEY, False)
+
+
+class Nano(threading.Thread):
+    def __init__(self, fd):
+        super().__init__(daemon=True)
+        self.fd = fd
+        self.got = []  # (cmd_hi, cmd_lo, chan, payload) from the host
+        self.lock = threading.Lock()
+
+    def send(self, cmd_hi, cmd_lo, chan, payload):
+        os.write(self.fd, frame(bytes([0x80, cmd_hi, cmd_lo, chan]) + bytes(payload)))
+
+    def answer(self, hi, lo, ch, p):
+        if lo == 0x00:  # a message for the bus: no reply
+            return
+        if lo == 0x8C:
+            return self.send(hi, lo, ch, b"\x00" + INFO)
+        if lo == 0xA0:
+            return self.send(hi, lo, ch, b"\x00" + bytes(8))
+        if lo in (0x84, 0xA2):
+            plain = xxtea(bytes(p), KEY, True)
+            assert plain[:8] == b"PASSTHRU", plain
+            return self.send(hi, lo, ch, b"\x00" + seal(b"PASSTHRU" + bytes(8)))
+        if lo == 0x86:
+            return self.send(hi, lo, ch, bytes([0, 0, 0, 0x2E, 0x43]))
+        self.send(hi, lo, ch, b"\x00")
+
+    def run(self):
+        buf, esc, started = bytearray(), False, False
+        while True:
+            try:
+                data = os.read(self.fd, 4096)
+            except OSError:
+                return
+            if os.environ.get("FAKE_DEBUG"):
+                print("host>", data.hex(), file=sys.stderr)
+            for b in data:
+                if b == 0xBB:
+                    if started and len(buf) >= 5:
+                        c = bytes(buf)
+                        assert sum(c[:-1]) & 0xFF == c[-1], c.hex()
+                        with self.lock:
+                            self.got.append((c[1], c[2], c[3], c[4:-1]))
+                        self.answer(c[1], c[2], c[3], c[4:-1])
+                    buf, esc, started = bytearray(), False, True
+                elif esc:
+                    buf.append(~b & 0xFF)
+                    esc = False
+                elif b == 0xDD:
+                    esc = True
+                elif started:
+                    buf.append(b)
+
+    def frames(self):
+        with self.lock:
+            return list(self.got)
+
+
+class Msg(C.Structure):
+    _fields_ = [("ProtocolID", C.c_uint32), ("RxStatus", C.c_uint32), ("TxFlags", C.c_uint32),
+                ("Timestamp", C.c_uint32), ("DataSize", C.c_uint32), ("ExtraDataIndex", C.c_uint32),
+                ("Data", C.c_uint8 * 4128)]
+
+
+class SConfig(C.Structure):
+    _fields_ = [("Parameter", C.c_uint32), ("Value", C.c_uint32)]
+
+
+class SConfigList(C.Structure):
+    _fields_ = [("NumOfParams", C.c_uint32), ("ConfigPtr", C.POINTER(SConfig))]
+
+
+CAN, SW_CAN_PS = 5, 0x8008
+CAN_ID_BOTH, SW_CAN_HV_TX, SW_CAN_HV_RX = 0x800, 0x400, 0x10000
+SET_CONFIG, LOOPBACK, J1962_PINS, PASS_FILTER = 2, 3, 0x8001, 1
+
+
+def msg(proto, data, flags=0):
+    m = Msg(ProtocolID=proto, TxFlags=flags, DataSize=len(data))
+    m.Data[: len(data)] = list(data)
+    return m
+
+
+def main():
+    lib = C.CDLL(os.path.abspath(sys.argv[1]))
+    master, slave = os.openpty()
+    path = os.ttyname(slave).encode()
+    nano = Nano(master)
+    nano.start()
+
+    def ok(rc, what):
+        if rc:
+            err = C.create_string_buffer(256)
+            lib.PassThruGetLastError(err)
+            raise SystemExit(f"{what}: {rc:#x} {err.value.decode(errors='replace')}")
+
+    def config(ch, param, value):
+        p = SConfig(param, value)
+        ok(lib.PassThruIoctl(ch, SET_CONFIG, C.byref(SConfigList(1, C.pointer(p))), None),
+           f"SET_CONFIG {param:#x}")
+
+    def opened(proto, baud, pins):
+        ch = C.c_uint32()
+        ok(lib.PassThruConnect(dev, proto, CAN_ID_BOTH, baud, C.byref(ch)), "PassThruConnect")
+        if pins:
+            config(ch.value, J1962_PINS, pins)
+        config(ch.value, LOOPBACK, 0)
+        all4, fid = msg(proto, bytes(4)), C.c_uint32()
+        ok(lib.PassThruStartMsgFilter(ch.value, PASS_FILTER, C.byref(all4), C.byref(all4), None,
+                                      C.byref(fid)), "PassThruStartMsgFilter")
+        return ch.value
+
+    dev = C.c_uint32()
+    ok(lib.PassThruOpen(path, C.byref(dev)), "PassThruOpen")
+    sw = opened(SW_CAN_PS, 33333, 0x0100)
+    hs = opened(CAN, 500000, None)
+    n = C.c_uint32(1)
+    ok(lib.PassThruWriteMsgs(sw, C.byref(msg(SW_CAN_PS, bytes([0, 0, 1, 0]), SW_CAN_HV_TX)),
+                             C.byref(n), 100), "HV wake")
+    n.value = 1
+    ok(lib.PassThruWriteMsgs(sw, C.byref(msg(SW_CAN_PS, bytes.fromhex("00000101fe013e0000000000"))),
+                             C.byref(n), 100), "tester present")
+    time.sleep(0.2)
+
+    # the bus answers on SW-CAN: one frame in high voltage mode, one ordinary
+    nano.send(0, 0x00, 0, bytes.fromhex("00001000 0004 00000100"))
+    nano.send(0, 0x00, 0, bytes.fromhex("00000000 000c 00000641 0201600000000000"))
+    got = (Msg * 8)()
+    n.value = 8
+    rc = lib.PassThruReadMsgs(sw, got, C.byref(n), 500)
+    rx = [(got[i].RxStatus, bytes(got[i].Data[: got[i].DataSize]).hex()) for i in range(n.value)]
+
+    frames = nano.frames()
+    sent = [(lo, ch, p.hex()) for hi, lo, ch, p in frames]
+    tx = [(hi, ch, p.hex()) for hi, lo, ch, p in frames if lo == 0x00]
+    want = [
+        ("SW-CAN open, engine 0x8101", (0x40, 0, "00008101") in sent),
+        ("SW-CAN params as VXDIAG sent them: 33333 baud, pin 1, controller 2",
+         any(lo == 0x45 and ch == 0 and "0003000082350002010000000100" "00000002" in p for lo, ch, p in sent)),
+        ("HS-CAN open", (0x40, 1, "00008101") in sent),
+        ("HS-CAN 500000 baud", any(lo == 0x45 and ch == 1 and p.startswith("00030007a120") for lo, ch, p in sent)),
+        ("HV wake with the firmware's flag 0x1000", any(ch == 0 and p == "0000100000040000" "0100" for hi, ch, p in tx)),
+        ("tester present without flags", any(ch == 0 and p == "00000000000c00000101fe013e0000000000" for hi, ch, p in tx)),
+        ("HV frame read as SW_CAN_HV_RX", (SW_CAN_HV_RX, "00000100") in rx),
+        ("ordinary frame read without flags", (0, "000006410201600000000000") in rx),
+    ]
+    for name, good in want:
+        print(("ok    " if good else "FAIL  ") + name)
+    if not all(g for _, g in want):
+        print("ReadMsgs rc", rc, rx)
+        for f in frames:
+            print("  %02x %02x %02x %s" % (f[0], f[1], f[2], f[3].hex()))
+        raise SystemExit(1)
+    lib.PassThruDisconnect(hs)
+    lib.PassThruDisconnect(sw)
+    ok(lib.PassThruClose(dev.value), "PassThruClose")
+
+
+if __name__ == "__main__":
+    main()
