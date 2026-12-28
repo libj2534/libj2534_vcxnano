@@ -9,6 +9,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -115,6 +116,9 @@ EXPORT int32_t PassThruOpen(void *pName, uint32_t *pDeviceID)
     snprintf(port_name, sizeof port_name, "%s", name && *name ? name : "");
     unsigned long id = 0;
     long rc = ovx_PassThruOpen(pName, pDeviceID ? &id : NULL);
+    /* the port runs on its own duplicate: discovery opens it once per pass */
+    if (!strncmp(port_name, "usbfd:", 6))
+        close(atoi(port_name + 6));
     if (pDeviceID)
         *pDeviceID = (uint32_t)id;
     return (int32_t)rc;

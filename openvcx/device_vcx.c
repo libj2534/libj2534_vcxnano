@@ -2278,6 +2278,10 @@ static DWORD WINAPI handoff_proc(LPVOID arg)
 
 #ifndef _WIN32
 const char *vcx_posix_port(void);   /* posix/abi.c: PassThruOpen's name, VCX_NANO_PORT or /dev/ttyACM0 */
+/* One port instead of a COM1-32 sweep: the third pass covers a Nano that takes 2 s to boot. */
+#define DISCOVERY_PASSES 3
+#else
+#define DISCOVERY_PASSES 2
 #endif
 
 static bool dev_connect_locked(char *err, size_t err_len)
@@ -2328,7 +2332,7 @@ static bool dev_connect_locked(char *err, size_t err_len)
      * roughly that cadence.  Refusing to look again turned a transient overlap
      * into a hard ERR_DEVICE_IN_USE that the application reports as "device is
      * busy, please disconnect first". */
-    for (int pass = 0; pass < 2 && !ok; pass++) {
+    for (int pass = 0; pass < DISCOVERY_PASSES && !ok; pass++) {
         if (pass) {
             if (s_connect_busy)
                 dev_log("dev_connect: %s was busy on the first pass; settling "
@@ -2355,7 +2359,7 @@ static bool dev_connect_locked(char *err, size_t err_len)
             if (err && err_len) snprintf(err, err_len,
                 "VCX Nano on %s is in use by another process", s_busy_port);
         } else {
-            dev_log("dev_connect: no VCX Nano found after 2 passes over COM1-32");
+            dev_log("dev_connect: no VCX Nano found after %d passes", DISCOVERY_PASSES);
             if (err && err_len) snprintf(err, err_len,
                 "VCX Nano not found (set VCX_NANO_PORT or attach on COM5)");
         }

@@ -7,9 +7,13 @@ command with status 00 and speaks the PASSTHRU session handshake the way the fir
 does: the key is GETINFO bytes 16..23 followed by the DH secret, which is 1.
 
     python3 test/fake_nano.py build/linux/libj2534_vcxnano.so
+
+With --usb the driver gets the fake as Android's usbfs fd (LD_PRELOAD test/usbfs_shim.c), and
+with --booting it doesn't answer the first two GETINFOs.
 """
 import ctypes as C
 import os
+import socket
 import struct
 import sys
 import threading
@@ -74,9 +78,10 @@ def seal(plain):
 
 
 class Nano(threading.Thread):
-    def __init__(self, fd):
+    def __init__(self, fd, booting):
         super().__init__(daemon=True)
         self.fd = fd
+        self.booting = booting
         self.got = []  # (cmd_hi, cmd_lo, chan, payload) from the host
         self.lock = threading.Lock()
 
@@ -85,6 +90,9 @@ class Nano(threading.Thread):
 
     def answer(self, hi, lo, ch, p):
         if lo == 0x00:  # a message for the bus: no reply
+            return
+        if lo == 0x8C and self.booting:
+            self.booting -= 1
             return
         if lo == 0x8C:
             return self.send(hi, lo, ch, b"\x00" + INFO)
@@ -156,9 +164,13 @@ def msg(proto, data, flags=0):
 
 def main():
     lib = C.CDLL(os.path.abspath(sys.argv[1]))
-    master, slave = os.openpty()
-    path = os.ttyname(slave).encode()
-    nano = Nano(master)
+    if "--usb" in sys.argv:
+        near, far = socket.socketpair()
+        master, path = far.fileno(), b"usbfd:%d" % near.detach()
+    else:
+        master, slave = os.openpty()
+        path = os.ttyname(slave).encode()
+    nano = Nano(master, 2 if "--booting" in sys.argv else 0)
     nano.start()
 
     def ok(rc, what):

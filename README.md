@@ -6,7 +6,7 @@ J2534 04.04 driver for the VXDIAG VCX Nano on Linux, Android and macOS. It is [O
 
 - J1962_PINS 0x0100 (pin 1) is accepted on CAN channels and routed to the third CAN controller, the single wire one on the GM Nano. VXDIAG's own driver sends pin 0x0100 and controller 2 for SW_CAN_PS.
 - CAN TxFlags and RxStatus are converted to and from the firmware's bits the way VXDIAG's driver (VCXPT32.dll 04.04.210328) does: SW_CAN_HV_TX 0x400 is 0x1000 on the wire, ISO15765_FRAME_PAD 0x40 is 0x200, ISO15765_ADDR_TYPE 0x80 is 0x400, and back for received messages (0x1000 is SW_CAN_HV_RX). K-line messages keep OpenVCX's raw flags.
-- On POSIX the port is the PassThruOpen name, VCX_NANO_PORT or /dev/ttyACM0 (on macOS the port with the Nano's USB id) instead of a COM1-32 scan, and PassThruClose releases it.
+- On POSIX the port is the PassThruOpen name, VCX_NANO_PORT or /dev/ttyACM0 (on macOS the port with the Nano's USB id) instead of a COM1-32 scan, tried three times instead of two because a Nano can take 2 s to boot, and PassThruClose releases it.
 
 `posix/` is the rest:
 

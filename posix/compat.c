@@ -559,10 +559,11 @@ HANDLE CreateFileA(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES
     p->dcb.ByteSize = 8;
 #ifdef __linux__
     if (!strncmp(path, "usbfd:", 6)) {
-        p->fd = atoi(path + 6);
-        p->own_fd = true; /* a dup from the host, closed with the port */
-        if (!usb_open(p)) {
-            close(p->fd);
+        p->fd = fcntl(atoi(path + 6), F_DUPFD_CLOEXEC, 0);
+        p->own_fd = true;
+        if (p->fd < 0 || !usb_open(p)) {
+            if (p->fd >= 0)
+                close(p->fd);
             free(p);
             SetLastError(ERROR_FILE_NOT_FOUND);
             return INVALID_HANDLE_VALUE;
