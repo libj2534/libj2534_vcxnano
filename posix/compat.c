@@ -16,6 +16,9 @@
 #ifdef __linux__
 #include <linux/usbdevice_fs.h>
 #endif
+#ifdef __APPLE__
+#define IOSSIOSPEED _IOW('T', 2, speed_t) /* IOKit/serial/ioss.h: any baud rate */
+#endif
 
 static __thread DWORD last_error;
 DWORD GetLastError(void) { return last_error; }
@@ -60,11 +63,15 @@ typedef struct {
 
 static void cond_init(pthread_cond_t *cv)
 {
+#ifdef __APPLE__
+    pthread_cond_init(cv, NULL);
+#else
     pthread_condattr_t a;
     pthread_condattr_init(&a);
     pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
     pthread_cond_init(cv, &a);
     pthread_condattr_destroy(&a);
+#endif
 }
 
 /* false on timeout */
@@ -72,6 +79,10 @@ static bool cond_wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, DWORD ms)
 {
     if (ms == INFINITE)
         return pthread_cond_wait(cv, mu) == 0;
+#ifdef __APPLE__
+    struct timespec t = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    return pthread_cond_timedwait_relative_np(cv, mu, &t) != ETIMEDOUT;
+#else
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     t.tv_sec += ms / 1000;
@@ -81,6 +92,7 @@ static bool cond_wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, DWORD ms)
         t.tv_nsec -= 1000000000L;
     }
     return pthread_cond_timedwait(cv, mu, &t) != ETIMEDOUT;
+#endif
 }
 
 /* Named events are how OpenVCX hands the port between processes on Windows; here a
@@ -516,6 +528,10 @@ static bool usb_pump(port_t *p)
 }
 #endif
 
+#ifdef __APPLE__
+/* a rate termios takes; IOSSIOSPEED sets the real one after it */
+static speed_t tty_speed(DWORD baud) { return baud > B230400 ? B230400 : baud; }
+#else
 static speed_t tty_speed(DWORD baud)
 {
     switch (baud) {
@@ -525,6 +541,7 @@ static speed_t tty_speed(DWORD baud)
     default: return B921600;
     }
 }
+#endif
 
 HANDLE CreateFileA(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
                    DWORD disposition, DWORD flags, HANDLE tmpl)
@@ -609,9 +626,14 @@ BOOL ReadFile(HANDLE h, LPVOID buf, DWORD n, LPDWORD got, LPOVERLAPPED ov)
         ssize_t r;
         while ((r = read(p->fd, tmp, sizeof tmp)) > 0)
             ring_put(p, tmp, (size_t)r);
+        bool gone = r < 0 && errno != EAGAIN && errno != EINTR;
+#ifdef __APPLE__ /* no poll() on devices */
+        gone |= r == 0;
+#else
         struct pollfd pf = { p->fd, POLLIN, 0 };
-        if ((r < 0 && errno != EAGAIN && errno != EINTR) ||
-            (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLHUP | POLLERR | POLLNVAL))))
+        gone |= poll(&pf, 1, 0) > 0 && (pf.revents & (POLLHUP | POLLERR | POLLNVAL));
+#endif
+        if (gone)
             p->dead = true;
     }
 #ifdef __linux__
@@ -654,8 +676,7 @@ BOOL WriteFile(HANDLE h, LPCVOID buf, DWORD n, LPDWORD wrote, LPOVERLAPPED ov)
             continue;
         }
         if (w < 0 && (errno == EINTR || errno == EAGAIN) && mono_ns() < until) {
-            struct pollfd pf = { p->fd, POLLOUT, 0 };
-            poll(&pf, 1, 5);
+            Sleep(1);
             continue;
         }
         if (w < 0 && errno != EAGAIN)
@@ -696,6 +717,11 @@ BOOL SetCommState(HANDLE h, DCB *dcb)
     t.c_cc[VTIME] = 0;
     if (tcsetattr(p->fd, TCSANOW, &t))
         return FALSE;
+#ifdef __APPLE__
+    speed_t speed = dcb->BaudRate;
+    if (ioctl(p->fd, IOSSIOSPEED, &speed) && errno != ENOTTY) /* a pty has no speed */
+        return FALSE;
+#endif
     int lines = TIOCM_DTR | TIOCM_RTS;
     ioctl(p->fd, dcb->fDtrControl ? TIOCMBIS : TIOCMBIC, &lines);
     return TRUE;

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: LGPL-3.0-only
- * The J2534 04.04 exports on Linux and Android: every "unsigned long" of the API is 32 bits,
+ * The J2534 04.04 exports on Linux, Android and macOS: every "unsigned long" of the API is 32 bits,
  * as on Windows and as hosts such as Tech3Win and OpenVehicleDiag expect.  OpenVCX's own
  * PassThru functions are built as ovx_PassThru* with the platform's long and called from
  * here.  pName is the port: a tty path, or "usbfd:<fd>" from Android's UsbManager. */
@@ -9,6 +9,10 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#endif
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -24,10 +28,55 @@ typedef struct { uint32_t NumOfBytes; uint8_t *BytePtr; } sbyte_array32;
 
 static char port_name[MAX_PATH];
 
+#ifdef __APPLE__
+/* The /dev/cu.* name of a USB serial port by its USB ids, NULL without one. */
+static long usb_id(io_object_t port, CFStringRef key)
+{
+    long v = -1;
+    CFTypeRef n = IORegistryEntrySearchCFProperty(port, kIOServicePlane, key, NULL,
+        kIORegistryIterateRecursively | kIORegistryIterateParents);
+    if (n && CFGetTypeID(n) == CFNumberGetTypeID())
+        CFNumberGetValue(n, kCFNumberLongType, &v);
+    if (n)
+        CFRelease(n);
+    return v;
+}
+
+static const char *usb_port(long vid, long pid)
+{
+    static char path[300];
+    io_iterator_t it;
+    if (IOServiceGetMatchingServices(0, IOServiceMatching("IOSerialBSDClient"), &it))
+        return NULL;
+    bool found = false;
+    for (io_object_t s; !found && (s = IOIteratorNext(it)); IOObjectRelease(s)) {
+        if (usb_id(s, CFSTR("idVendor")) != vid || usb_id(s, CFSTR("idProduct")) != pid)
+            continue;
+        CFTypeRef v = IORegistryEntryCreateCFProperty(s, CFSTR("IOCalloutDevice"), NULL, 0);
+        found = v && CFStringGetCString(v, path, sizeof path, kCFStringEncodingUTF8);
+        if (v)
+            CFRelease(v);
+    }
+    IOObjectRelease(it);
+    return found ? path : NULL;
+}
+#endif
+
 const char *vcx_posix_port(void)
 {
     const char *env = getenv("VCX_NANO_PORT");
-    return port_name[0] ? port_name : env && *env ? env : "/dev/ttyACM0";
+    if (port_name[0])
+        return port_name;
+    if (env && *env)
+        return env;
+#ifdef __APPLE__
+    const char *found = usb_port(0x1A86, 0x55D3); /* CH343 */
+    if (!found)
+        found = usb_port(0x0403, 0x6001); /* FT232R, which a KKL cable can be too */
+    if (found)
+        return found;
+#endif
+    return "/dev/ttyACM0";
 }
 
 static void from32(PASSTHRU_MSG *m, const msg32 *s)

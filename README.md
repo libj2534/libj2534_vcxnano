@@ -1,12 +1,12 @@
 # libj2534_vcxnano
 
-J2534 04.04 driver for the VXDIAG VCX Nano on Linux and Android. It is [OpenVCX](https://github.com/erik683/OpenVCX) by Erik Fuller and the OpenVCX contributors, unchanged where it could be, with a POSIX layer under it. LGPL-3.0-only, like OpenVCX: see LICENSE and COPYING.
+J2534 04.04 driver for the VXDIAG VCX Nano on Linux, Android and macOS. It is [OpenVCX](https://github.com/erik683/OpenVCX) by Erik Fuller and the OpenVCX contributors, unchanged where it could be, with a POSIX layer under it. LGPL-3.0-only, like OpenVCX: see LICENSE and COPYING.
 
 `openvcx/` is OpenVCX's `dll/` at the commit in `openvcx/UPSTREAM`, with these changes:
 
 - J1962_PINS 0x0100 (pin 1) is accepted on CAN channels and routed to the third CAN controller, the single wire one on the GM Nano. VXDIAG's own driver sends pin 0x0100 and controller 2 for SW_CAN_PS.
 - CAN TxFlags and RxStatus are converted to and from the firmware's bits the way VXDIAG's driver (VCXPT32.dll 04.04.210328) does: SW_CAN_HV_TX 0x400 is 0x1000 on the wire, ISO15765_FRAME_PAD 0x40 is 0x200, ISO15765_ADDR_TYPE 0x80 is 0x400, and back for received messages (0x1000 is SW_CAN_HV_RX). K-line messages keep OpenVCX's raw flags.
-- On POSIX the port is the PassThruOpen name, VCX_NANO_PORT or /dev/ttyACM0 instead of a COM1-32 scan, and PassThruClose releases it.
+- On POSIX the port is the PassThruOpen name, VCX_NANO_PORT or /dev/ttyACM0 (on macOS the port with the Nano's USB id) instead of a COM1-32 scan, and PassThruClose releases it.
 
 `posix/` is the rest:
 
@@ -18,9 +18,14 @@ The GM Nano's SW_CAN_HS and SW_CAN_NS (83.3k) are not supported. VXDIAG's driver
 ## Build
 
 ```
-make            # build/linux/libj2534_vcxnano.so
+make            # build/linux/libj2534_vcxnano.so, on a Mac build/macos/libj2534_vcxnano.so
+make install    # that one and vcxnano.json to ~/.passthru, where Tech3Win finds it
 make android    # build/android/arm64-v8a/libj2534_vcxnano.so, NDK=<Android NDK>
 make test       # a fake Nano on a pty: SW-CAN and HS-CAN opens checked against VXDIAG's frames
 ```
 
-On Linux the Nano shows up as /dev/ttyACM0 (CH343) or /dev/ttyUSB0 (FTDI); give the path as the PassThruOpen name or in VCX_NANO_PORT. `VCX_NANO_LOG=<file>` and `VCX_NANO_LOG_LEVEL=2` write OpenVCX's log.
+On Linux the Nano shows up as /dev/ttyACM0 (CH343) or /dev/ttyUSB0 (FTDI); give the path as the PassThruOpen name or in VCX_NANO_PORT.
+
+On macOS (11 or newer, built with the Xcode command line tools, for Apple silicon and Intel in one file) the driver looks for the CH343 (USB 1A86:55D3) and then an FT232R (0403:6001). A KKL cable can have an FT232R too: unplug it, or give the path, `/dev/cu.usbmodem*` or `/dev/cu.usbserial*`. Not run on a Mac yet.
+
+`VCX_NANO_LOG=<file>` and `VCX_NANO_LOG_LEVEL=2` write OpenVCX's log.

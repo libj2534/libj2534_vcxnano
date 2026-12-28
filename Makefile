@@ -1,4 +1,6 @@
-# make            build/linux/libj2534_vcxnano.so
+# make            build/linux/libj2534_vcxnano.so, on a Mac build/macos/libj2534_vcxnano.so for
+#                 Apple silicon and Intel
+# make install    that one and vcxnano.json to ~/.passthru
 # make android    build/android/arm64-v8a/libj2534_vcxnano.so (NDK = the Android NDK)
 # make test       the POSIX layer's own checks
 
@@ -11,10 +13,17 @@ HDR := $(wildcard openvcx/*.h posix/*.h)
 CFLAGS := -std=gnu11 -O2 -fPIC -fvisibility=hidden -Wall -Wno-missing-field-initializers \
 	-D_GNU_SOURCE -Iposix -Iopenvcx
 LDFLAGS := -shared -pthread -Wl,--no-undefined
+MAC := -arch arm64 -arch x86_64 -mmacosx-version-min=11.0
 
-.PHONY: all android test clean
+ifeq ($(shell uname),Darwin)
+LIB := build/macos/libj2534_vcxnano.so
+else
+LIB := build/linux/libj2534_vcxnano.so
+endif
 
-all: build/linux/libj2534_vcxnano.so
+.PHONY: all android install test clean
+
+all: $(LIB)
 
 android: build/android/arm64-v8a/libj2534_vcxnano.so
 
@@ -27,11 +36,20 @@ endef
 build/linux/libj2534_vcxnano.so: $(SRC) $(HDR)
 	$(call link,cc,-ldl)
 
+build/macos/libj2534_vcxnano.so: LDFLAGS := -shared -framework IOKit -framework CoreFoundation
+build/macos/libj2534_vcxnano.so: $(SRC) $(HDR)
+	$(call link,cc,$(MAC))
+
 build/android/arm64-v8a/libj2534_vcxnano.so: $(SRC) $(HDR)
 	$(call link,$(NDK_CC),)
 
-test: build/linux/libj2534_vcxnano.so
-	python3 -I test/fake_nano.py build/linux/libj2534_vcxnano.so
+install: $(LIB)
+	mkdir -p ~/.passthru
+	install -m755 $(LIB) ~/.passthru/
+	install -m644 vcxnano.json ~/.passthru/
+
+test: $(LIB)
+	python3 -I test/fake_nano.py $(LIB)
 
 clean:
 	rm -rf build
