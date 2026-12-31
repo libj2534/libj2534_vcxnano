@@ -85,8 +85,10 @@ class Nano(threading.Thread):
         self.got = []  # (cmd_hi, cmd_lo, chan, payload) from the host
         self.lock = threading.Lock()
 
+    # a real Nano sends one byte status frames (9B) of its own between the others
     def send(self, cmd_hi, cmd_lo, chan, payload):
-        os.write(self.fd, frame(bytes([0x80, cmd_hi, cmd_lo, chan]) + bytes(payload)))
+        status = b"".join(frame([0x80, 0x61, 0, c, 0x9B]) for c in range(3))
+        os.write(self.fd, status + frame(bytes([0x80, cmd_hi, cmd_lo, chan]) + bytes(payload)) + status)
 
     def answer(self, hi, lo, ch, p):
         if lo == 0x00:  # a message for the bus: no reply

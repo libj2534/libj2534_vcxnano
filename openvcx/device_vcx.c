@@ -1023,29 +1023,27 @@ void dev_shutdown(void)
 }
 
 /* ---- framing (vcx_transport.c) ---- */
-/* Read one BB..BB frame into content (unescaped, checksum-verified). */
-static int read_frame(uint8_t *content, int cap, DWORD timeout_ms)
+/* Read the next good BB..BB frame into the parser's buffer (unescaped,
+ * checksum-verified). Returns -1 timeout_ms after start. */
+static int read_frame(vcx_parser_t *p, DWORD start, DWORD timeout_ms)
 {
-    vcx_parser_t p;
-    vcx_parser_init(&p, content, cap);
-    DWORD start = GetTickCount();
     for (;;) {
         if (GetTickCount() - start > timeout_ms) return -1;
         uint8_t b; DWORD got = 0;
         if (!ReadFile(s_com, &b, 1, &got, NULL) || got == 0) { Sleep(1); continue; }
-        switch (vcx_parser_push(&p, b)) {
+        switch (vcx_parser_push(p, b)) {
         case VCX_RX_FRAME:
-            return p.len - 1;
+            return p->len - 1;
         case VCX_RX_BAD_CSUM:
             STAT_BUMP(rx_bad_csum);
-            dev_log_hex(content, p.len, "< RX BAD CHECKSUM (sync read) got=%02X "
-                        "want=%02X len=%d", content[p.len - 1],
-                        vcx_checksum(content, p.len - 1), p.len);
-            return -1;
+            dev_log_hex(p->buf, p->len, "< RX BAD CHECKSUM (sync read) got=%02X "
+                        "want=%02X len=%d", p->buf[p->len - 1],
+                        vcx_checksum(p->buf, p->len - 1), p->len);
+            break;
         case VCX_RX_OVERSIZE:
             STAT_LOG(rx_oversize, "< RX DROPPED oversize frame (sync read): "
-                     ">%d bytes (#%ld)", p.len);
-            return -1;
+                     ">%d bytes (#%ld)", p->len);
+            break;
         default:
             break;
         }
@@ -1921,10 +1919,14 @@ static bool sync_is_vcx(void)
     DWORD wrote = 0;
     if (!WriteFile(s_com, frame, flen, &wrote, NULL) || wrote != (DWORD)flen) return false;
     uint8_t content[256];
-    int clen = read_frame(content, sizeof(content), 800);
-    if (clen < 8) return false;
-    for (int i = 0; i + 8 <= clen; i++)
-        if (memcmp(&content[i], "VCX-NANO", 8) == 0) {
+    vcx_parser_t p;
+    vcx_parser_init(&p, content, sizeof(content));
+    DWORD start = GetTickCount();
+    int clen;
+    /* Status and bus frames can arrive ahead of the reply. */
+    while ((clen = read_frame(&p, start, 800)) >= 0) {
+        for (int i = 0; i + 8 <= clen; i++) {
+            if (memcmp(&content[i], "VCX-NANO", 8) != 0) continue;
             /* response = four-byte header, status, then 64-byte raw info */
             if (clen >= 29 && content[4] == VCX_STATUS_OK) {
                 memcpy(s_license_key_prefix, content + 5 + 16, 8);
@@ -1938,6 +1940,7 @@ static bool sync_is_vcx(void)
             }
             return true;
         }
+    }
     return false;
 }
 
