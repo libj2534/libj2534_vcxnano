@@ -2896,7 +2896,7 @@ static long filters_replay(uint8_t chan, int prev_n)
  * before the first start reach MS-CAN (114 frames), the same parameters pushed
  * via stop/params/start reach nothing.  So a bus change reopens the channel. */
 static long chan_bring_up(uint8_t chan, uint16_t engine,
-                          const uint8_t *params, int plen)
+                          const uint8_t *params, int plen, bool start)
 {
     uint8_t op[4] = {0x00, 0x00, (uint8_t)(engine>>8), (uint8_t)engine};
     long st = vcx_xact(0x00, VCX_OP_OPEN, chan, op, 4, NULL, NULL, 0);
@@ -2914,7 +2914,7 @@ static long chan_bring_up(uint8_t chan, uint16_t engine,
     if (vcx_xact(0x00, VCX_OP_PARAMS,   chan, params, (uint16_t)plen,
                  NULL, NULL, 0) != VCX_STATUS_OK ||
         vcx_xact(0x00, VCX_OP_FILTINIT, chan, &one, 1, NULL, NULL, 0) != VCX_STATUS_OK ||
-        vcx_xact(0x00, VCX_OP_START,    chan, &chb, 1, NULL, NULL, 0) != VCX_STATUS_OK) {
+        (start && vcx_xact(0x00, VCX_OP_START, chan, &chb, 1, NULL, NULL, 0) != VCX_STATUS_OK)) {
         /* OPEN went through but a later step did not.  Unwind it with the same
          * STOP+CLOSE do_disconnect uses, or the device keeps a channel it thinks
          * is open while the host holds no table entry for it -- the next connect
@@ -2981,7 +2981,10 @@ static long do_connect(const uint8_t *p, uint8_t *resp, uint16_t *rl, uint16_t c
         dev_log("  connect flags 0x%08lX: K_LINE_ONLY/LISTEN_ONLY/SELF_TEST have "
                 "no comm-param on this device (decoded, not pushed)",
                 (unsigned long)flags);
-    long st = chan_bring_up((uint8_t)chan, engine, par, par_n);
+    /* A pin-select CAN channel starts when J1962_PINS names its pins.  Without them
+     * the firmware starts it on CAN1 and retunes the HS-CAN channel already there. */
+    bool pins_pending = engine_is_can(engine) && proto >= 0x8000u && proto < VCXID_LIN;
+    long st = chan_bring_up((uint8_t)chan, engine, par, par_n, !pins_pending);
     if (st != STATUS_NOERROR) {
         /* chan_bring_up has already unwound the device side (STOP+CLOSE) if OPEN
          * had gone through.  Clear this slot's host-side caches too: the failed
@@ -4438,7 +4441,7 @@ static long do_ioctl(const uint8_t *p, uint16_t plen, uint8_t *resp, uint16_t *r
             device_uncertain = true;
             vcx_xact(0x00, VCX_OP_STOP,  (uint8_t)ch, NULL, 0, NULL, NULL, 0);
             vcx_xact(0x00, VCX_OP_CLOSE, (uint8_t)ch, NULL, 0, NULL, NULL, 0);
-            long st = chan_bring_up((uint8_t)ch, engine, all, an);
+            long st = chan_bring_up((uint8_t)ch, engine, all, an, true);
             if (st != STATUS_NOERROR) { result = st; goto config_failed; }
             s_filter_seq[ch] = 0;   /* the reopened channel has no filters */
             dev_log("  channel %d reopened on the new pins (%d params)", ch, an / 6);

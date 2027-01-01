@@ -83,6 +83,8 @@ class Nano(threading.Thread):
         self.fd = fd
         self.booting = booting
         self.got = []  # (cmd_hi, cmd_lo, chan, payload) from the host
+        self.params = {}  # chan -> comm-params since its open
+        self.starts = []  # (chan, CAN controller, baud) of every START
         self.lock = threading.Lock()
 
     # a real Nano sends one byte status frames (9B) of its own between the others
@@ -106,6 +108,12 @@ class Nano(threading.Thread):
             return self.send(hi, lo, ch, b"\x00" + seal(b"PASSTHRU" + bytes(8)))
         if lo == 0x86:
             return self.send(hi, lo, ch, bytes([0, 0, 0, 0x2E, 0x43]))
+        if lo == 0x40:
+            self.params[ch] = {}
+        elif lo == 0x45:
+            self.params[ch].update(struct.iter_unpack(">HI", p))
+        elif lo == 0x42:
+            self.starts.append((ch, self.params[ch].get(0x100, 0), self.params[ch].get(3)))
         self.send(hi, lo, ch, b"\x00")
 
     def run(self):
@@ -226,6 +234,8 @@ def main():
          any(lo == 0x45 and ch == 0 and "0003000082350002010000000100" "00000002" in p for lo, ch, p in sent)),
         ("HS-CAN open", (0x40, 1, "00008101") in sent),
         ("HS-CAN 500000 baud", any(lo == 0x45 and ch == 1 and p.startswith("00030007a120") for lo, ch, p in sent)),
+        ("SW-CAN never started on the HS controller, which would retune it to 33333",
+         nano.starts == [(0, 2, 33333), (1, 0, 500000)]),
         ("HV wake with the firmware's flag 0x1000", any(ch == 0 and p == "0000100000040000" "0100" for hi, ch, p in tx)),
         ("tester present without flags", any(ch == 0 and p == "00000000000c00000101fe013e0000000000" for hi, ch, p in tx)),
         ("HV frame read as SW_CAN_HV_RX", (SW_CAN_HV_RX, "00000100") in rx),
@@ -235,6 +245,7 @@ def main():
         print(("ok    " if good else "FAIL  ") + name)
     if not all(g for _, g in want):
         print("ReadMsgs rc", rc, rx)
+        print("starts", nano.starts)
         for f in frames:
             print("  %02x %02x %02x %s" % (f[0], f[1], f[2], f[3].hex()))
         raise SystemExit(1)
