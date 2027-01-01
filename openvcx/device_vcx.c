@@ -1726,8 +1726,7 @@ static long vcx_send_msg(uint8_t chan, const uint8_t *payload, int plen,
  *
  * Firmware 1.9.4.2 derives its 16-byte outer key as:
  *   GetInfo.raw[16:24] || DH_shared_secret_le64
- * where DH uses g=5 over p=2^64-59.  It does not reject the public value 1,
- * therefore shared_secret=1 for every device private exponent.  The outer
+ * where DH uses g=5 over p=2^64-59, all values little-endian.  The outer
  * cipher is corrected Block TEA with 64+floor(52/n) rounds (not standard
  * XXTEA's 6+floor(52/n)).  The only trailer check is A567A567 at plaintext end.
  *
@@ -1828,6 +1827,24 @@ static void license_record_duration(LONG ms)
            InterlockedCompareExchange(&s_stat.lic_unlock_ms_max, ms, prev) != prev);
 }
 
+/* base^exp modulo the prime 2^64-59. */
+static uint64_t dh_pow(uint64_t base, uint64_t exp)
+{
+    const unsigned __int128 p = 0xFFFFFFFFFFFFFFC5u;
+    unsigned __int128 r = 1, b = base;
+    for (; exp; exp >>= 1, b = b * b % p)
+        if (exp & 1) r = r * b % p;
+    return (uint64_t)r;
+}
+
+static void license_key(uint8_t key[16], const uint8_t device_public[8], uint64_t secret)
+{
+    uint64_t pub = load32le(device_public) | (uint64_t)load32le(device_public + 4) << 32;
+    uint64_t shared = dh_pow(pub, secret);
+    store32le(key + 8, (uint32_t)shared);
+    store32le(key + 12, (uint32_t)(shared >> 32));
+}
+
 static bool license_unlock(void)
 {
     if (!s_have_license_key_prefix || s_com == INVALID_HANDLE_VALUE) return false;
@@ -1838,14 +1855,19 @@ static bool license_unlock(void)
     EnterCriticalSection(&s_license);
     STAT_BUMP(lic_unlock_attempts);
     DWORD unlock_start = GetTickCount();
-    uint8_t key[16] = {0}, public_one[8] = {1, 0, 0, 0, 0, 0, 0, 0};
+    /* Any exponent does: the exchange is a handshake here, it protects nothing. */
+    const uint64_t secret = 0x5A17C0DE2026u;
+    uint64_t pub = dh_pow(5, secret);
+    uint8_t key[16], host_public[8];
     memcpy(key, s_license_key_prefix, 8);
-    key[8] = 1;                         /* DH shared secret, little-endian */
+    store32le(host_public, (uint32_t)pub);
+    store32le(host_public + 4, (uint32_t)(pub >> 32));
 
     uint8_t device_public[8]; uint16_t response_len = 0;
-    long status = vcx_xact(0, VCX_OP_LICENSE_DH, 0, public_one, sizeof(public_one),
+    long status = vcx_xact(0, VCX_OP_LICENSE_DH, 0, host_public, sizeof(host_public),
                            device_public, &response_len, sizeof(device_public));
     if (status != VCX_STATUS_OK || response_len != 8) goto fail;
+    license_key(key, device_public, secret);
 
     uint8_t query[16] = {'P','A','S','S','T','H','R','U', 0,0,0,0,0,0,0,0};
     uint8_t sealed_query[32], record[32];
@@ -1856,12 +1878,12 @@ static bool license_unlock(void)
     if (status != VCX_STATUS_OK || !license_open(record, response_len, 16, key) ||
         memcmp(record, "PASSTHRU", 8) != 0) goto fail;
 
-    /* Firmware generates a new private exponent for the second phase.  Public
-     * value 1 keeps the newly derived shared secret equal to 1 as well. */
+    /* Firmware generates a new private exponent for the second phase. */
     response_len = 0;
-    status = vcx_xact(0, VCX_OP_LICENSE_DH, 0, public_one, sizeof(public_one),
+    status = vcx_xact(0, VCX_OP_LICENSE_DH, 0, host_public, sizeof(host_public),
                       device_public, &response_len, sizeof(device_public));
     if (status != VCX_STATUS_OK || response_len != 8) goto fail;
+    license_key(key, device_public, secret);
 
     uint8_t selector[0x90] = {0}, sealed_selector[0xA0];
     store32le(selector + 0x80, 0);       /* accept the device record's own validity */
@@ -1926,7 +1948,7 @@ static bool sync_is_vcx(void)
     /* Status and bus frames can arrive ahead of the reply. */
     while ((clen = read_frame(&p, start, 800)) >= 0) {
         for (int i = 0; i + 8 <= clen; i++) {
-            if (memcmp(&content[i], "VCX-NANO", 8) != 0) continue;
+            if (memcmp(&content[i], "VCX-", 4) != 0) continue; /* NANO, or PLUS for an SE */
             /* response = four-byte header, status, then 64-byte raw info */
             if (clen >= 29 && content[4] == VCX_STATUS_OK) {
                 memcpy(s_license_key_prefix, content + 5 + 16, 8);
@@ -2015,7 +2037,7 @@ static bool try_open_once(const char *name)
         DCB eff; memset(&eff, 0, sizeof(eff)); eff.DCBlength = sizeof(eff);
         COMMTIMEOUTS et; memset(&et, 0, sizeof(et));
         BOOL have_dcb = GetCommState(h, &eff), have_to = GetCommTimeouts(h, &et);
-        dev_log("port %s: VCX-NANO identified, using it", name);
+        dev_log("port %s: VCX identified, using it", name);
         if (have_dcb)
             dev_log("  link: %lu baud %u%c%s binary=%d dtr=%d rts=%d "
                     "xon/xoff=%d/%d cts=%d dsr=%d",
@@ -2048,7 +2070,7 @@ static bool try_open_once(const char *name)
     /* Which ports were opened but did not answer is half of a "device not
      * found" diagnosis, and none of it used to reach the log. */
     if (dev_log_verbose())
-        dev_log("port %s: opened but no VCX-NANO GETINFO reply", name);
+        dev_log("port %s: opened but no VCX GETINFO reply", name);
     CloseHandle(h); s_com = INVALID_HANDLE_VALUE; return false;
 }
 
@@ -2353,6 +2375,8 @@ static bool dev_connect_locked(char *err, size_t err_len)
 #else
         (void)env;
         ok = try_open(vcx_posix_port());
+        /* nobody there, unlike a Nano that is still booting */
+        if (!strncmp(vcx_posix_port(), "tcp:", 4) && s_last_open_err == ERROR_FILE_NOT_FOUND) break;
 #endif
     }
     if (!ok) {

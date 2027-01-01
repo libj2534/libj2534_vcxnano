@@ -2,7 +2,8 @@
  * The J2534 04.04 exports on Linux, Android and macOS: every "unsigned long" of the API is 32 bits,
  * as on Windows and as hosts such as Tech3Win and OpenVehicleDiag expect.  OpenVCX's own
  * PassThru functions are built as ovx_PassThru* with the platform's long and called from
- * here.  pName is the port: a tty path, or "usbfd:<fd>" from Android's UsbManager. */
+ * here.  pName is the port: a tty path, "usbfd:<fd>" from Android's UsbManager, or
+ * "tcp:[<ip>[:port]]" for a VCX SE. */
 #include "rename.h"
 #include "j2534.h"
 #include "rename_undef.h"

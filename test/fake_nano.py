@@ -4,12 +4,13 @@
 The frames the driver sends are checked against what VXDIAG's own driver sent a GM Nano
 for the same calls (its log of a 2010 9-3, 2026-11-15).  The device side answers every
 command with status 00 and speaks the PASSTHRU session handshake the way the firmware
-does: the key is GETINFO bytes 16..23 followed by the DH secret, which is 1.
+does: the key is GETINFO bytes 16..23 followed by the DH secret (g 5, p 2^64-59).
 
     python3 test/fake_nano.py build/linux/libj2534_vcxnano.so
 
 With --usb the driver gets the fake as Android's usbfs fd (LD_PRELOAD test/usbfs_shim.c), and
-with --booting it doesn't answer the first two GETINFOs.
+with --booting it doesn't answer the first two GETINFOs.  With --tcp it is a VCX SE: the name and
+firmware of a real one's reply (log of 2027-01-01), on a TCP port.
 """
 import ctypes as C
 import os
@@ -69,12 +70,12 @@ INFO = bytearray(64)
 INFO[16:24] = bytes.fromhex("1122334455667788")
 INFO[28:36] = b"VCX-NANO"
 INFO[60:64] = bytes([1, 9, 4, 2])
-KEY = bytes(INFO[16:24]) + struct.pack("<Q", 1)
+P = 2**64 - 59
 
 
-def seal(plain):
+def seal(plain, key):
     tail = struct.pack("<I", MARKER) + bytes(12)
-    return xxtea(plain + tail, KEY, False)
+    return xxtea(plain + tail, key, False)
 
 
 class Nano(threading.Thread):
@@ -82,6 +83,8 @@ class Nano(threading.Thread):
         super().__init__(daemon=True)
         self.fd = fd
         self.booting = booting
+        self.key = None
+        self.exchanges = 0
         self.got = []  # (cmd_hi, cmd_lo, chan, payload) from the host
         self.params = {}  # chan -> comm-params since its open
         self.starts = []  # (chan, CAN controller, baud) of every START
@@ -101,11 +104,18 @@ class Nano(threading.Thread):
         if lo == 0x8C:
             return self.send(hi, lo, ch, b"\x00" + INFO)
         if lo == 0xA0:
-            return self.send(hi, lo, ch, b"\x00" + bytes(8))
-        if lo in (0x84, 0xA2):
-            plain = xxtea(bytes(p), KEY, True)
-            assert plain[:8] == b"PASSTHRU", plain
-            return self.send(hi, lo, ch, b"\x00" + seal(b"PASSTHRU" + bytes(8)))
+            self.exchanges += 1
+            secret = 0x1234567 + self.exchanges
+            host = struct.unpack("<Q", p)[0]
+            assert 1 < host < P - 1, host
+            self.key = bytes(INFO[16:24]) + struct.pack("<Q", pow(host, secret, P))
+            return self.send(hi, lo, ch, b"\x00" + struct.pack("<Q", pow(5, secret, P)))
+        if lo in (0x84, 0xA1, 0xA2):
+            plain = xxtea(bytes(p), self.key, True)
+            name, mark = (plain[0x88:0x90], plain[0x90:0x94]) if lo == 0xA1 else (plain[:8], plain[16:20])
+            if name != b"PASSTHRU" or mark != struct.pack("<I", MARKER):
+                return self.send(hi, lo, ch, b"\xFE")
+            return self.send(hi, lo, ch, b"\x00" + (b"" if lo == 0xA1 else seal(b"PASSTHRU" + bytes(8), self.key)))
         if lo == 0x86:
             return self.send(hi, lo, ch, bytes([0, 0, 0, 0x2E, 0x43]))
         if lo == 0x40:
@@ -117,11 +127,22 @@ class Nano(threading.Thread):
         self.send(hi, lo, ch, b"\x00")
 
     def run(self):
+        if not isinstance(self.fd, socket.socket):
+            return self.talk()
+        server = self.fd
+        while True:  # the driver connects again for every try
+            self.link = server.accept()[0]
+            self.fd = self.link.fileno()
+            self.talk()
+
+    def talk(self):
         buf, esc, started = bytearray(), False, False
         while True:
             try:
                 data = os.read(self.fd, 4096)
             except OSError:
+                return
+            if not data:
                 return
             if os.environ.get("FAKE_DEBUG"):
                 print("host>", data.hex(), file=sys.stderr)
@@ -174,7 +195,12 @@ def msg(proto, data, flags=0):
 
 def main():
     lib = C.CDLL(os.path.abspath(sys.argv[1]))
-    if "--usb" in sys.argv:
+    if "--tcp" in sys.argv:
+        INFO[28:36], INFO[60:64] = b"VCX-PLUS", bytes([1, 9, 6, 0])
+        server = socket.create_server(("127.0.0.1", 0))
+        path = b"tcp:127.0.0.1:%d" % server.getsockname()[1]
+        master = server
+    elif "--usb" in sys.argv:
         near, far = socket.socketpair()
         master, path = far.fileno(), b"usbfd:%d" % near.detach()
     else:
@@ -249,6 +275,14 @@ def main():
         for f in frames:
             print("  %02x %02x %02x %s" % (f[0], f[1], f[2], f[3].hex()))
         raise SystemExit(1)
+    if "--tcp" in sys.argv:  # the box goes away in the middle of a session
+        nano.link.shutdown(socket.SHUT_RDWR)
+        time.sleep(0.3)
+        n.value = 1
+        rc = lib.PassThruWriteMsgs(sw, C.byref(msg(SW_CAN_PS, bytes(8))), C.byref(n), 100)
+        print(("ok    " if rc else "FAIL  ") + f"write after the connection dropped is refused ({rc:#x})")
+        lib.PassThruClose(dev.value)
+        raise SystemExit(not rc)
     lib.PassThruDisconnect(hs)
     lib.PassThruDisconnect(sw)
     ok(lib.PassThruClose(dev.value), "PassThruClose")

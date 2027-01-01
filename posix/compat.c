@@ -1,15 +1,19 @@
 /* SPDX-License-Identifier: LGPL-3.0-only
  * windows.h on POSIX: locks, events, threads, clocks, and the Nano's serial port as a tty
- * or an Android usbfs fd (CH343 in CDC mode, or an FTDI FT232R). */
+ * an Android usbfs fd (CH343 in CDC mode, or an FTDI FT232R), or a VCX SE's TCP port. */
 #include "windows.h"
 
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -384,7 +388,7 @@ BOOL CryptReleaseContext(HCRYPTPROV p, DWORD flags) { (void)p; (void)flags; retu
 
 /* ---- the serial port ---- */
 
-enum { TTY, CDC, FTDI };
+enum { TTY, CDC, FTDI, NET };
 
 typedef struct {
     int kind;
@@ -543,6 +547,57 @@ static speed_t tty_speed(DWORD baud)
 }
 #endif
 
+static int tcp_connect(const char *host, const char *svc)
+{
+    struct addrinfo hint = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM,
+                             .ai_flags = AI_NUMERICHOST | AI_NUMERICSERV }, *ai;
+    if (getaddrinfo(host, svc, &hint, &ai))
+        return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0), err = -1, one = 1;
+    if (fd >= 0) {
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        fcntl(fd, F_SETFL, O_NONBLOCK);
+        err = connect(fd, ai->ai_addr, ai->ai_addrlen) ? errno : 0;
+        if (err == EINPROGRESS) {
+            struct pollfd pf = { fd, POLLOUT, 0 };
+            socklen_t n = sizeof err;
+            if (poll(&pf, 1, 1500) <= 0)
+                err = ETIMEDOUT;
+            else
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &n);
+        }
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+#ifdef TCP_USER_TIMEOUT
+        unsigned ms = 5000; /* out of WiFi range nothing else ends the connection */
+        setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof ms);
+#endif
+#ifdef SO_NOSIGPIPE
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+    }
+    freeaddrinfo(ai);
+    if (err && fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+/* "<ip>[:port]", or nothing for the two addresses a VCX SE has. */
+static int net_open(const char *where)
+{
+    char host[64];
+    snprintf(host, sizeof host, "%s", where);
+    char *colon = strchr(host, ':');
+    if (colon)
+        *colon++ = 0;
+    const char *svc = colon && *colon ? colon : "6820";
+    if (*host)
+        return tcp_connect(host, svc);
+    int fd = tcp_connect("192.168.171.1", svc);
+    return fd >= 0 ? fd : tcp_connect("192.168.8.1", svc);
+}
+
 HANDLE CreateFileA(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
                    DWORD disposition, DWORD flags, HANDLE tmpl)
 {
@@ -571,9 +626,10 @@ HANDLE CreateFileA(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES
         return p;
     }
 #endif
-    p->how = TTY;
+    bool net = !strncmp(path, "tcp:", 4);
+    p->how = net ? NET : TTY;
     p->own_fd = true;
-    p->fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    p->fd = net ? net_open(path + 4) : open(path, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (p->fd < 0) {
         SetLastError(errno == EACCES ? ERROR_ACCESS_DENIED
                      : errno == EBUSY ? ERROR_SHARING_VIOLATION : ERROR_FILE_NOT_FOUND);
@@ -587,7 +643,7 @@ static BOOL port_close(HANDLE h)
 {
     port_t *p = h;
 #ifdef __linux__
-    if (p->how != TTY) {
+    if (p->how == CDC || p->how == FTDI) {
         ioctl(p->fd, USBDEVFS_DISCARDURB, &p->urb);
         struct usbdevfs_urb *u;
         while (ioctl(p->fd, USBDEVFS_REAPURBNDELAY, &u) == 0)
@@ -622,12 +678,13 @@ BOOL ReadFile(HANDLE h, LPVOID buf, DWORD n, LPDWORD got, LPOVERLAPPED ov)
     port_t *p = port(h);
     if (!p)
         return FALSE;
-    if (p->how == TTY) {
+    if (p->how == TTY || p->how == NET) {
         uint8_t tmp[4096];
         ssize_t r;
         while ((r = read(p->fd, tmp, sizeof tmp)) > 0)
             ring_put(p, tmp, (size_t)r);
         bool gone = r < 0 && errno != EAGAIN && errno != EINTR;
+        gone |= r == 0 && p->how == NET;
 #ifdef __APPLE__ /* no poll() on devices */
         gone |= r == 0;
 #else
@@ -665,13 +722,14 @@ BOOL WriteFile(HANDLE h, LPCVOID buf, DWORD n, LPDWORD wrote, LPOVERLAPPED ov)
     while (*wrote < n) {
         ssize_t w;
 #ifdef __linux__
-        if (p->how != TTY) {
+        if (p->how == CDC || p->how == FTDI) {
             struct usbdevfs_bulktransfer bt = { (unsigned)p->ep_out, n - *wrote, 1000,
                                                 (void *)(b + *wrote) };
             w = ioctl(p->fd, USBDEVFS_BULK, &bt);
         } else
 #endif
-            w = write(p->fd, b + *wrote, n - *wrote);
+            w = p->how == NET ? send(p->fd, b + *wrote, n - *wrote, MSG_NOSIGNAL)
+                              : write(p->fd, b + *wrote, n - *wrote);
         if (w > 0) {
             *wrote += (DWORD)w;
             continue;
@@ -703,6 +761,8 @@ BOOL SetCommState(HANDLE h, DCB *dcb)
     if (!p)
         return FALSE;
     p->dcb = *dcb;
+    if (p->how == NET)
+        return TRUE;
 #ifdef __linux__
     if (p->how != TTY)
         return usb_line(p, dcb->BaudRate);

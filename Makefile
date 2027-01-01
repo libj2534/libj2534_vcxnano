@@ -51,6 +51,8 @@ install: $(LIB)
 test: $(LIB)
 	python3 -I test/fake_nano.py $(LIB)
 	python3 -I test/fake_nano.py $(LIB) --booting
+	python3 -I test/fake_nano.py $(LIB) --tcp
+	python3 -I test/fake_nano.py $(LIB) --tcp --booting
 ifneq ($(shell uname),Darwin)
 	cc -shared -fPIC -Wall -Wextra -o build/linux/usbfs_shim.so test/usbfs_shim.c
 	LD_PRELOAD=build/linux/usbfs_shim.so python3 -I test/fake_nano.py $(LIB) --usb
